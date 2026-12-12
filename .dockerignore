@@ -1,3 +1,7 @@
 .git
 *.html
 linxo-reader
+test.sh
+.env
+*.env
+.idea

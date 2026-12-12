@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -15,11 +16,15 @@ import (
 type Session struct {
 	Browser *rod.Browser
 	Page    *rod.Page
+
+	launcher *launcher.Launcher
 }
 
 // New launches a Chromium instance and returns a connected Session.
+// The caller must call Close to stop the process and delete its profile.
 func New(ctx context.Context, headless bool, chromeBin string) (*Session, error) {
 	l := launcher.New().
+		Context(ctx).
 		Headless(headless).
 		NoSandbox(true).
 		Set("disable-gpu", "true")
@@ -28,22 +33,40 @@ func New(ctx context.Context, headless bool, chromeBin string) (*Session, error)
 		l = l.Bin(chromeBin)
 	}
 
-	wsURL := l.MustLaunch()
+	wsURL, err := l.Launch()
+	if err != nil {
+		// Cleanup() would block forever if the process never started.
+		_ = os.RemoveAll(l.Get(flags.UserDataDir))
+		return nil, fmt.Errorf("browser launch: %w", err)
+	}
+
+	s := &Session{launcher: l}
 
 	browser := rod.New().ControlURL(wsURL).Context(ctx)
 	if err := browser.Connect(); err != nil {
+		s.Close()
 		return nil, fmt.Errorf("browser connect: %w", err)
 	}
+	s.Browser = browser
 
 	page, err := browser.Page(proto.TargetCreateTarget{})
 	if err != nil {
-		_ = browser.Close()
+		s.Close()
 		return nil, fmt.Errorf("page creation: %w", err)
 	}
+	s.Page = page
 
-	page.MustSetViewport(1400, 1200, 1, false)
+	err = page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{
+		Width:             1400,
+		Height:            1200,
+		DeviceScaleFactor: 1,
+	})
+	if err != nil {
+		s.Close()
+		return nil, fmt.Errorf("set viewport: %w", err)
+	}
 
-	return &Session{Browser: browser, Page: page}, nil
+	return s, nil
 }
 
 // Navigate loads a URL and waits for the page to finish loading.
@@ -51,7 +74,9 @@ func (s *Session) Navigate(url string) error {
 	if err := s.Page.Navigate(url); err != nil {
 		return fmt.Errorf("navigate: %w", err)
 	}
-	s.Page.MustWaitLoad()
+	if err := s.Page.WaitLoad(); err != nil {
+		return fmt.Errorf("wait load: %w", err)
+	}
 	return nil
 }
 
@@ -84,14 +109,19 @@ func (s *Session) UserAgent() (string, error) {
 	return res.Value.Str(), nil
 }
 
-// Close tears down the page and browser.
+// Close stops the browser process and removes its temporary profile.
+// It is safe to call more than once.
 func (s *Session) Close() {
-	if s.Page != nil {
-		_ = s.Page.Close()
+	if s.launcher == nil {
+		return
 	}
 	if s.Browser != nil {
 		_ = s.Browser.Close()
 	}
+	// Kill covers a hung browser or an expired context.
+	s.launcher.Kill()
+	s.launcher.Cleanup()
+	s.launcher = nil
 }
 
 func init() {

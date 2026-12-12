@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"linxo-reader/internal/config"
@@ -271,5 +275,99 @@ func TestShowBanks_CacheHit(t *testing.T) {
 	}
 	if callCount != 1 {
 		t.Fatalf("expected still 1 fetch (cache hit), got %d", callCount)
+	}
+}
+
+// Failure handling and rate limit tests --------------------------------------
+
+func get(srv *Server, key string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/showbanks", nil)
+	req.Header.Set("X-Api-Key", key)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	return w
+}
+
+func TestShowBanks_ConcurrentFailureFetchesOnce(t *testing.T) {
+	var calls atomic.Int32
+	srv := newTestServer("secret123", func(ctx context.Context) ([]models.Transaction, error) {
+		calls.Add(1)
+		return failingFetcher(ctx)
+	})
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			code := get(srv, "secret123").Code
+			if code != http.StatusInternalServerError && code != http.StatusServiceUnavailable {
+				t.Errorf("unexpected status %d", code)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Errorf("expected 1 fetch, got %d", got)
+	}
+}
+
+func TestShowBanks_CooldownDuration(t *testing.T) {
+	cases := map[string]struct {
+		err  error
+		want int
+	}{
+		"generic": {fmt.Errorf("boom"), int(errorCooldown.Seconds())},
+		"login":   {fmt.Errorf("auth: %w", models.ErrLoginFailed), int(loginCooldown.Seconds())},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer("secret123", func(context.Context) ([]models.Transaction, error) {
+				return nil, tc.err
+			})
+			get(srv, "secret123")
+
+			w := get(srv, "secret123")
+			if w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503, got %d", w.Code)
+			}
+			if got := w.Header().Get("Retry-After"); got != strconv.Itoa(tc.want) {
+				t.Errorf("expected Retry-After %d, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestShowBanks_FetcherPanic(t *testing.T) {
+	srv := newTestServer("secret123", func(context.Context) ([]models.Transaction, error) {
+		panic("boom")
+	})
+
+	if w := get(srv, "secret123"); w.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", w.Code)
+	}
+}
+
+func TestApiKeyAuth_RateLimit(t *testing.T) {
+	srv := newTestServer("secret123", nil)
+
+	for i := range maxAuthFailures {
+		if w := get(srv, "wrong"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i, w.Code)
+		}
+	}
+	if w := get(srv, "secret123"); w.Code != http.StatusTooManyRequests {
+		t.Errorf("expected 429 after repeated failures, got %d", w.Code)
+	}
+}
+
+func TestShowBanks_ErrorHidesDetails(t *testing.T) {
+	srv := newTestServer("secret123", failingFetcher)
+
+	for range 2 { // the failure itself, then the cooldown answer
+		if body := get(srv, "secret123").Body.String(); strings.Contains(body, "connection timeout") {
+			t.Errorf("internal error leaked: %s", body)
+		}
 	}
 }

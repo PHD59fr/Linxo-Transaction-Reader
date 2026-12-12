@@ -100,6 +100,7 @@ All configuration is driven by **environment variables** and **CLI flags**.
 | `BROWSER_TIMEOUT` | `3m`    | Max browser session duration |
 | `-debug`          | false   | Run browser in visible mode  |
 | `-port`           | 8080    | HTTP listening port          |
+| `LISTEN_HOST` / `-host` | `127.0.0.1` | Listen address (`0.0.0.0` in the Docker image) |
 
 ---
 
@@ -120,12 +121,10 @@ go run ./cmd/linxo-reader
 ```bash
 docker build -t linxo-reader .
 
-docker run -p 8080:8080 \
-  -e API_KEY="your-secret-key" \
-  -e LINXO_EMAIL="you@example.com" \
-  -e LINXO_PASSWORD="your-password" \
-  linxo-reader
+docker run -p 127.0.0.1:8080:8080 --env-file .env linxo-reader
 ```
+
+The `.env` file holds `API_KEY`, `LINXO_EMAIL` and `LINXO_PASSWORD`, one `NAME=value` per line, without quotes.
 
 ---
 
@@ -143,14 +142,20 @@ curl -H "X-Api-Key: your-secret-key" \
 ```json
 [
   {
+    "id": "9f2c4b1e7a0d4c6f8b3a5e1d2c7f9a04",
     "from": "CARTE MONOPRIX",
     "category": "Courses",
-    "amount": "-42.50",
+    "amount": "-42,50",
     "date": "28/03/2026",
-    "note": ""
+    "account": "Compte courant",
+    "connection": "Ma banque"
   }
 ]
 ```
+
+Linxo exports no transaction ID, so `id` is derived from the connection, account, date, label and amount. Identical operations are numbered. It changes if the label, date or amount changes in Linxo.
+
+Amounts and dates are text, as Linxo exports them. `category`, `note`, `account`, `connection`, `cheque_number` and `labels` are omitted when empty.
 
 ---
 
@@ -162,6 +167,14 @@ Every request must include a valid API key:
 | ------ | ----------------------------- |
 | Header | `X-Api-Key: <key>`            |
 | Bearer | `Authorization: Bearer <key>` |
+
+After 10 failed attempts in a minute, a client IP gets `429` until the window ends.
+
+The service speaks plain HTTP. To reach it from another machine, put it behind a TLS reverse proxy, and use a long random key (`openssl rand -hex 32`).
+
+## ⚠️ **Errors**
+
+A failed fetch returns `500` with a generic message; the cause is in the server logs. An export without operations returns `[]`. Linxo is then left alone for 1 minute, or 15 minutes if the login was rejected: requests get `503` with `Retry-After`. Restarting the service clears the delay.
 
 ---
 

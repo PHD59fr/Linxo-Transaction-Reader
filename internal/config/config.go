@@ -10,6 +10,7 @@ import (
 
 // Config holds all runtime configuration.
 type Config struct {
+	Host           string
 	Port           string
 	APIKey         string
 	Debug          bool
@@ -22,11 +23,18 @@ type Config struct {
 
 // Load reads configuration from environment variables and CLI flags.
 func Load() *Config {
-	fs := flag.NewFlagSet("linxo-reader", flag.ContinueOnError)
+	return load(os.Args[1:])
+}
+
+func load(args []string) *Config {
+	// ExitOnError: an unknown flag stops the program, and -h prints the usage.
+	fs := flag.NewFlagSet("linxo-reader", flag.ExitOnError)
 	debug := fs.Bool("debug", false, "Launch browser visibly (non-headless)")
 	port := fs.String("port", "8080", "HTTP listen port")
-	if err := fs.Parse(os.Args[1:]); err != nil {
-		log.Printf("warning: failed to parse flags: %v", err)
+	host := fs.String("host", envOr("LISTEN_HOST", "127.0.0.1"), "HTTP listen address")
+	_ = fs.Parse(args) // never returns an error with ExitOnError
+	if fs.NArg() > 0 {
+		log.Fatalf("unexpected arguments: %q", fs.Args())
 	}
 
 	apiKey := envOr("API_KEY", "")
@@ -39,12 +47,14 @@ func Load() *Config {
 		log.Fatal("LINXO_EMAIL env var is required")
 	}
 
-	linxoPass := envOr("LINXO_PASSWORD", "")
+	// Not trimmed: leading or trailing spaces may be part of the password.
+	linxoPass := os.Getenv("LINXO_PASSWORD")
 	if linxoPass == "" {
 		log.Fatal("LINXO_PASSWORD env var is required")
 	}
 
 	return &Config{
+		Host:           *host,
 		Port:           *port,
 		APIKey:         apiKey,
 		Debug:          *debug,

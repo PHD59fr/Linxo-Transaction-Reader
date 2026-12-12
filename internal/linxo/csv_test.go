@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"testing"
 	"unicode/utf16"
+
+	"linxo-reader/models"
 )
 
 // helpers ------------------------------------------------------------------
@@ -219,9 +221,12 @@ func TestParseTransactions_ValidCSV(t *testing.T) {
 
 func TestParseTransactions_EmptyCSV(t *testing.T) {
 	csvData := makeTabCSV("Date\tLibellé\tMontant")
-	_, err := ParseTransactions(csvData)
-	if err == nil {
-		t.Fatal("expected error for empty CSV")
+	rows, err := ParseTransactions(csvData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows == nil || len(rows) != 0 {
+		t.Errorf("expected an empty, non-nil list, got %#v", rows)
 	}
 }
 
@@ -280,5 +285,85 @@ func TestParseTransactions_AccentedHeaders(t *testing.T) {
 	}
 	if rows[0].Category != "Alimentation" {
 		t.Errorf("expected %q, got %q", "Alimentation", rows[0].Category)
+	}
+}
+
+func TestParseTransactions_UnbalancedQuoteKeepsAllRows(t *testing.T) {
+	csvData := makeTabCSV(
+		"Date\tLibellé\tMontant",
+		"25/03/2026\t\"BROKEN LABEL\t-1.00",
+		"24/03/2026\tSECOND\t-2.00",
+		"23/03/2026\tTHIRD\t-3.00",
+	)
+
+	rows, err := ParseTransactions(csvData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 transactions, got %d", len(rows))
+	}
+	if rows[2].From != "THIRD" || rows[2].Amount != "-3.00" {
+		t.Errorf("unexpected last row: %+v", rows[2])
+	}
+}
+
+func TestParseTransactions_MissingRequiredColumn(t *testing.T) {
+	csvData := makeTabCSV(
+		"Date\tLibellé\tSomething",
+		"25/03/2026\tSHOP\t-1.00",
+	)
+
+	if _, err := ParseTransactions(csvData); err == nil {
+		t.Fatal("expected an error when the amount column is missing")
+	}
+}
+
+func TestParseTransactions_AllExportColumns(t *testing.T) {
+	csvData := makeTabCSV(
+		"Date\tLibellé\tCatégorie\tMontant\tNotes\tN° de chèque\tLabels\tNom du compte\tNom de la connexion",
+		"25/03/2026\tSHOP\tCourses\t-1,50\tnote\t0000123\tperso\tCompte courant\tMa banque",
+	)
+
+	rows, err := ParseTransactions(csvData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := models.Transaction{
+		From: "SHOP", Category: "Courses", Amount: "-1,50", Date: "25/03/2026", Note: "note",
+		ChequeNumber: "0000123", Labels: "perso", Account: "Compte courant", Connection: "Ma banque",
+	}
+	if len(rows) == 1 {
+		want.ID = rows[0].ID
+	}
+	if len(rows) != 1 || rows[0] != want {
+		t.Errorf("got %+v, want %+v", rows, want)
+	}
+}
+
+func TestParseTransactions_IDs(t *testing.T) {
+	const header = "Date\tLibellé\tMontant\tNotes"
+	const coffee = "25/03/2026\tCOFFEE\t-1,50\t"
+	parse := func(rows ...string) []models.Transaction {
+		t.Helper()
+		got, err := ParseTransactions(makeTabCSV(append([]string{header}, rows...)...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	before := parse(coffee, coffee)
+	if before[0].ID == "" || before[0].ID == before[1].ID {
+		t.Fatalf("identical operations need distinct IDs: %+v", before)
+	}
+
+	// A newer operation and an edited note leave existing IDs unchanged.
+	after := parse("26/03/2026\tSHOP\t-9,00\t", coffee+"edited", coffee, coffee)
+	if after[1].ID != before[0].ID || after[2].ID != before[1].ID {
+		t.Error("existing IDs changed")
+	}
+	if after[3].ID == before[0].ID || after[3].ID == before[1].ID {
+		t.Error("a third identical operation needs its own ID")
 	}
 }
