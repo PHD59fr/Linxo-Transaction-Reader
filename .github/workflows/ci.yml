@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: phd59fr/linxo-transaction-reader
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -33,4 +39,30 @@ jobs:
 
       - uses: golangci/golangci-lint-action@v7
         with:
-          version: v2.13.1
+          version: v2.16.0
+
+  docker:
+    # Publishes only from master, and only code that passed the tests and lint.
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Secrets are not used on pull requests: the image is only built there.
+      - uses: docker/login-action@v4
+        if: github.event_name == 'push'
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

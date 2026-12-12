@@ -1,0 +1,5 @@
+# Local scripts and env files holding credentials
+test.sh
+.env
+*.env
+!.env.example

@@ -20,7 +20,7 @@ func TestLoad_AllDefaults(t *testing.T) {
 		"LINXO_PASSWORD": "pass123",
 	})
 
-	cfg := Load()
+	cfg := load(nil)
 
 	if cfg.APIKey != "test-key" {
 		t.Errorf("expected APIKey=%q, got %q", "test-key", cfg.APIKey)
@@ -34,45 +34,66 @@ func TestLoad_AllDefaults(t *testing.T) {
 	if cfg.Port != "8080" {
 		t.Errorf("expected Port=%q, got %q", "8080", cfg.Port)
 	}
-	if cfg.Headless != true {
-		t.Error("expected Headless=true by default")
-	}
-	if cfg.BrowserTimeout != 3*time.Minute {
-		t.Errorf("expected BrowserTimeout=3m, got %v", cfg.BrowserTimeout)
+	if cfg.FetchTimeout != time.Minute {
+		t.Errorf("expected FetchTimeout=1m, got %v", cfg.FetchTimeout)
 	}
 }
 
 func TestLoad_CustomValues(t *testing.T) {
 	setEnv(t, map[string]string{
-		"API_KEY":         "my-key",
-		"LINXO_EMAIL":     "a@b.com",
-		"LINXO_PASSWORD":  "pw",
-		"CHROME_BIN":      "/usr/bin/chromium",
-		"BROWSER_TIMEOUT": "30s",
+		"API_KEY":        "my-key",
+		"LINXO_EMAIL":    "a@b.com",
+		"LINXO_PASSWORD": "pw",
+		"FETCH_TIMEOUT":  "30s",
 	})
 
-	cfg := Load()
+	cfg := load(nil)
 
-	if cfg.ChromeBin != "/usr/bin/chromium" {
-		t.Errorf("expected ChromeBin=%q, got %q", "/usr/bin/chromium", cfg.ChromeBin)
-	}
-	if cfg.BrowserTimeout != 30*time.Second {
-		t.Errorf("expected BrowserTimeout=30s, got %v", cfg.BrowserTimeout)
+	if cfg.FetchTimeout != 30*time.Second {
+		t.Errorf("expected FetchTimeout=30s, got %v", cfg.FetchTimeout)
 	}
 }
 
 func TestLoad_InvalidTimeoutFallsBack(t *testing.T) {
 	setEnv(t, map[string]string{
-		"API_KEY":         "k",
-		"LINXO_EMAIL":     "e",
-		"LINXO_PASSWORD":  "p",
-		"BROWSER_TIMEOUT": "not-a-duration",
+		"API_KEY":        "k",
+		"LINXO_EMAIL":    "e",
+		"LINXO_PASSWORD": "p",
+		"FETCH_TIMEOUT":  "not-a-duration",
 	})
 
-	cfg := Load()
+	cfg := load(nil)
 
-	if cfg.BrowserTimeout != 3*time.Minute {
-		t.Errorf("expected fallback to 3m, got %v", cfg.BrowserTimeout)
+	if cfg.FetchTimeout != time.Minute {
+		t.Errorf("expected fallback to 1m, got %v", cfg.FetchTimeout)
+	}
+}
+
+func TestLoad_ListenHost(t *testing.T) {
+	setEnv(t, map[string]string{
+		"API_KEY":        "k",
+		"LINXO_EMAIL":    "e",
+		"LINXO_PASSWORD": "p",
+		"LISTEN_HOST":    "",
+	})
+	if got := load(nil).Host; got != "127.0.0.1" {
+		t.Errorf("expected loopback by default, got %q", got)
+	}
+
+	t.Setenv("LISTEN_HOST", "0.0.0.0")
+	if got := load(nil).Host; got != "0.0.0.0" {
+		t.Errorf("expected %q, got %q", "0.0.0.0", got)
+	}
+}
+
+func TestLoad_PasswordKeepsSpaces(t *testing.T) {
+	setEnv(t, map[string]string{
+		"API_KEY":        "k",
+		"LINXO_EMAIL":    "e",
+		"LINXO_PASSWORD": " secret ",
+	})
+	if got := load(nil).LinxoPass; got != " secret " {
+		t.Errorf("password was altered: %q", got)
 	}
 }
 

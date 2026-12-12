@@ -4,50 +4,30 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"time"
 
-	"linxo-reader/internal/browser"
 	"linxo-reader/internal/config"
 	"linxo-reader/models"
 )
 
-const linxoScopeURL = "https://wwws.linxo.com"
+const linxoURL = "https://wwws.linxo.com"
 
-// FetchTransactions orchestrates the full flow: browser login, cookie
-// extraction, CSV download, and parsing.
+// FetchTransactions logs in, downloads the CSV export and parses it.
 func FetchTransactions(ctx context.Context, cfg *config.Config) ([]models.Transaction, error) {
-	ctx, cancel := context.WithTimeout(ctx, cfg.BrowserTimeout)
+	ctx, cancel := context.WithTimeout(ctx, cfg.FetchTimeout)
 	defer cancel()
 
-	sess, err := browser.New(ctx, cfg.Headless, cfg.ChromeBin)
-	if err != nil {
-		return nil, fmt.Errorf("browser: %w", err)
-	}
-	defer sess.Close()
+	return fetch(ctx, linxoURL, cfg.LinxoEmail, cfg.LinxoPass)
+}
 
-	if err := sess.Navigate(loginURL); err != nil {
-		return nil, err
-	}
-	time.Sleep(2 * time.Second)
-
-	if err := Login(sess.Page, cfg.LinxoEmail, cfg.LinxoPass); err != nil {
-		return nil, err
-	}
-
-	cookieParts, viewID, err := sess.Cookies(linxoScopeURL)
+func fetch(ctx context.Context, baseURL, email, password string) ([]models.Transaction, error) {
+	s, err := newSession(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	if viewID == "" {
-		log.Println("LinxoPViewSelection cookie not found; requesting the default view")
+	if err := s.login(ctx, email, password); err != nil {
+		return nil, fmt.Errorf("login: %w", err)
 	}
-
-	userAgent, err := sess.UserAgent()
-	if err != nil {
-		return nil, err
-	}
-
-	csvData, err := DownloadCSV(cookieParts[0], viewID, userAgent)
+	csvData, err := s.downloadCSV(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("download CSV: %w", err)
 	}

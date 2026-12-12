@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 
 	"linxo-reader/internal/api"
 	"linxo-reader/internal/config"
@@ -15,14 +16,15 @@ func main() {
 
 	cfg := config.Load()
 
-	log.Printf("Starting bank API on :%s (debug=%v)", cfg.Port, cfg.Debug)
+	addr := net.JoinHostPort(cfg.Host, cfg.Port)
+	log.Printf("Starting bank API on %s", addr)
 
 	fetcher := func(ctx context.Context) ([]models.Transaction, error) {
 		return linxo.FetchTransactions(ctx, cfg)
 	}
 
 	srv := api.NewServer(cfg, fetcher)
-	if err := srv.Run(":" + cfg.Port); err != nil {
+	if err := srv.Run(addr); err != nil {
 		log.Fatal(err)
 	}
 }

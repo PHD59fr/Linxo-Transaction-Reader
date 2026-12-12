@@ -4,8 +4,13 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
+	"math"
 	"net/http"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,8 +30,28 @@ type Server struct {
 	router  *gin.Engine
 	fetcher TransactionFetcher
 	cache   *responseCache
-	fetchMu sync.Mutex
+
+	mu       sync.Mutex // guards the three fields below
+	inflight *fetchCall
+	lastErr  error
+	retryAt  time.Time
 }
+
+// fetchCall is one upstream fetch, shared by every request waiting for it.
+type fetchCall struct {
+	done chan struct{} // closed once data and err are set
+	data []byte
+	err  error
+}
+
+// How long upstream is left alone after a failed fetch. A rejected login waits
+// longer so that the Linxo account does not get locked.
+const (
+	errorCooldown = time.Minute
+	loginCooldown = 15 * time.Minute
+)
+
+var errCoolingDown = errors.New("previous fetch failed, retry later")
 
 type cachedResponse struct {
 	data      []byte
@@ -65,7 +90,9 @@ func NewServer(cfg *config.Config, fetcher TransactionFetcher) *Server {
 	r := gin.New()
 	r.Use(gin.Recovery())
 	r.Use(gin.Logger())
-	r.Use(apiKeyAuth(cfg.APIKey))
+	// Trust no proxy header: the rate limiter must see the real peer address.
+	_ = r.SetTrustedProxies(nil)
+	r.Use(apiKeyAuth(cfg.APIKey, newAuthLimiter()))
 
 	s := &Server{
 		cfg:     cfg,
@@ -104,48 +131,107 @@ func (s *Server) Run(addr string) error {
 const cacheKeyTransactions = "transactions"
 
 func (s *Server) handleShowBanks(c *gin.Context) {
-	if data, ok := s.cache.get(cacheKeyTransactions); ok {
-		log.Printf("Returning %d transactions (cached)", countTransactions(data))
+	data, retryAfter, err := s.transactions(c.Request.Context())
+	switch {
+	case errors.Is(err, errCoolingDown):
+		c.Header("Retry-After", strconv.Itoa(int(math.Ceil(retryAfter.Seconds()))))
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": publicError(err)})
+	case err != nil:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": publicError(err)})
+	default:
+		log.Printf("Returning %d transactions", countTransactions(data))
 		c.Data(http.StatusOK, "application/json", data)
-		return
 	}
+}
 
-	// Serialize fetches so only one browser session runs at a time.
-	s.fetchMu.Lock()
-	defer s.fetchMu.Unlock()
+// publicError is what a client may learn about a failure. runFetch logs the rest.
+func publicError(err error) string {
+	msg := "fetch failed, see the server logs"
+	if errors.Is(err, models.ErrLoginFailed) {
+		msg = "linxo login failed, see the server logs"
+	}
+	if errors.Is(err, errCoolingDown) {
+		msg += " (retry later)"
+	}
+	return msg
+}
 
-	// Double-check after acquiring the lock.
+// transactions returns the cached payload, or waits for the shared fetch.
+// ctx only bounds the wait: the fetch goes on if this caller gives up.
+func (s *Server) transactions(ctx context.Context) ([]byte, time.Duration, error) {
+	s.mu.Lock()
 	if data, ok := s.cache.get(cacheKeyTransactions); ok {
-		log.Printf("Returning %d transactions (cached)", countTransactions(data))
-		c.Data(http.StatusOK, "application/json", data)
-		return
+		s.mu.Unlock()
+		return data, 0, nil
 	}
+	if wait := time.Until(s.retryAt); wait > 0 {
+		err := fmt.Errorf("%w: %w", errCoolingDown, s.lastErr)
+		s.mu.Unlock()
+		return nil, wait, err
+	}
+	call := s.inflight
+	if call == nil {
+		call = &fetchCall{done: make(chan struct{})}
+		s.inflight = call
+		go s.runFetch(context.WithoutCancel(ctx), call)
+	}
+	s.mu.Unlock()
 
-	items, err := s.fetcher(c.Request.Context())
+	select {
+	case <-call.done:
+		return call.data, 0, call.err
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	}
+}
+
+// runFetch performs the upstream fetch and publishes its outcome.
+func (s *Server) runFetch(ctx context.Context, call *fetchCall) {
+	defer func() {
+		// This goroutine is outside gin.Recovery: a panic would stop the process.
+		if r := recover(); r != nil {
+			log.Printf("panic during fetch: %v\n%s", r, debug.Stack())
+			call.data, call.err = nil, errors.New("internal error")
+		}
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if call.err != nil {
+			cooldown := errorCooldown
+			if errors.Is(call.err, models.ErrLoginFailed) {
+				cooldown = loginCooldown
+			}
+			log.Printf("fetch failed, next attempt in %v: %v", cooldown, call.err)
+			s.lastErr, s.retryAt = call.err, time.Now().Add(cooldown)
+		} else {
+			s.cache.set(cacheKeyTransactions, call.data)
+		}
+		s.inflight = nil
+		close(call.done)
+	}()
+
+	items, err := s.fetcher(ctx)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		call.err = err
 		return
 	}
-
-	data, err := json.Marshal(items)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "marshal error"})
-		return
-	}
-
-	s.cache.set(cacheKeyTransactions, data)
-	log.Printf("Returning %d transactions", len(items))
-	c.Data(http.StatusOK, "application/json", data)
+	call.data, call.err = json.Marshal(items)
 }
 
 func (s *Server) handleHealth(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-func apiKeyAuth(validKey string) gin.HandlerFunc {
+func apiKeyAuth(validKey string, limiter *authLimiter) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.URL.Path == "/health" {
 			c.Next()
+			return
+		}
+		ip := c.ClientIP()
+		if limiter.blocked(ip) {
+			c.Header("Retry-After", strconv.Itoa(int(authFailureWindow.Seconds())))
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many failed attempts"})
 			return
 		}
 		key := c.GetHeader("X-Api-Key")
@@ -156,6 +242,7 @@ func apiKeyAuth(validKey string) gin.HandlerFunc {
 			}
 		}
 		if subtle.ConstantTimeCompare([]byte(key), []byte(validKey)) != 1 {
+			limiter.fail(ip)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
