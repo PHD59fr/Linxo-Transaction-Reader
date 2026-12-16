@@ -44,6 +44,10 @@ type fetchCall struct {
 	err  error
 }
 
+// fetchedAtHeader tells when the returned export was fetched. It gets older than
+// the cache TTL while upstream fails.
+const fetchedAtHeader = "X-Data-Fetched-At"
+
 // How long upstream is left alone after a failed fetch. A rejected login waits
 // longer so that the Linxo account does not get locked.
 const (
@@ -76,6 +80,14 @@ func (c *responseCache) get(key string) ([]byte, bool) {
 		return nil, false
 	}
 	return e.data, true
+}
+
+// last returns an entry whatever its age.
+func (c *responseCache) last(key string) (cachedResponse, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	e, ok := c.entries[key]
+	return e, ok
 }
 
 func (c *responseCache) set(key string, data []byte) {
@@ -132,6 +144,12 @@ const cacheKeyTransactions = "transactions"
 
 func (s *Server) handleShowBanks(c *gin.Context) {
 	data, retryAfter, err := s.transactions(c.Request.Context())
+	// The cache holds the latest successful export: the one just returned, or the
+	// one to fall back on after a failure.
+	if last, ok := s.cache.last(cacheKeyTransactions); ok {
+		c.Header(fetchedAtHeader, last.createdAt.UTC().Format(time.RFC3339))
+		data, err = last.data, nil
+	}
 	switch {
 	case errors.Is(err, errCoolingDown):
 		c.Header("Retry-After", strconv.Itoa(int(math.Ceil(retryAfter.Seconds()))))

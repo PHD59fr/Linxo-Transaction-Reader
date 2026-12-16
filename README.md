@@ -138,7 +138,9 @@ The service speaks plain HTTP. To reach it from another machine, put it behind a
 
 ## ⚠️ **Errors**
 
-A failed fetch returns `500` with a generic message; the cause is in the server logs. An export without operations returns `[]`. Linxo is then left alone for 1 minute, or 15 minutes if the login was rejected: requests get `503` with `Retry-After`. Restarting the service clears the delay.
+A successful export is cached for 10 minutes. After that, if Linxo fails, the last successful export is still returned with `200`, for as long as the failures last. Every `200` carries an `X-Data-Fetched-At` header, the time the export was fetched (UTC): more than 10 minutes old means Linxo is failing. The cache is in memory, so a restart empties it.
+
+With no export to fall back on, a failed fetch returns `500` with a generic message; the cause is in the server logs. An export without operations returns `[]`. After any failure, Linxo is left alone for 1 minute, or 15 minutes if the login was rejected: meanwhile, requests with no cached export get `503` with `Retry-After`. Restarting the service clears the delay.
 
 ---
 

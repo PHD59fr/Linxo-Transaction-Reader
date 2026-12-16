@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"linxo-reader/internal/config"
 	"linxo-reader/models"
@@ -368,6 +369,35 @@ func TestShowBanks_ErrorHidesDetails(t *testing.T) {
 	for range 2 { // the failure itself, then the cooldown answer
 		if body := get(srv, "secret123").Body.String(); strings.Contains(body, "connection timeout") {
 			t.Errorf("internal error leaked: %s", body)
+		}
+	}
+}
+
+func TestShowBanks_ServesLastExportWhileFetchFails(t *testing.T) {
+	failing := false
+	srv := newTestServer("secret123", func(ctx context.Context) ([]models.Transaction, error) {
+		if failing {
+			return failingFetcher(ctx)
+		}
+		return stubFetcher(ctx)
+	})
+	srv.cache.ttl = time.Nanosecond
+
+	fresh := get(srv, "secret123")
+	fetchedAt := fresh.Header().Get(fetchedAtHeader)
+	if _, err := time.Parse(time.RFC3339, fetchedAt); err != nil {
+		t.Errorf("fresh answer: bad %s: %v", fetchedAtHeader, err)
+	}
+
+	failing = true
+	time.Sleep(time.Millisecond)
+	for _, step := range []string{"failed fetch", "cooldown"} {
+		w := get(srv, "secret123")
+		if w.Code != http.StatusOK || w.Body.String() != fresh.Body.String() {
+			t.Errorf("%s: expected the last export, got %d %s", step, w.Code, w.Body)
+		}
+		if got := w.Header().Get(fetchedAtHeader); got != fetchedAt {
+			t.Errorf("%s: expected %s %q, got %q", step, fetchedAtHeader, fetchedAt, got)
 		}
 	}
 }
